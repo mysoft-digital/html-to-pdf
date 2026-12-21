@@ -346,6 +346,7 @@ dotnet test tests/Api.Tests
 | `ASPNETCORE_URLS` | `http://+:8080` (Docker) | Dinleme adresi |
 | `Serilog:MinimumLevel:Default` | `Information` | Log seviyesi |
 | `Services:HtmlToPdf:BaseUrl` | `http://localhost:5090` | İstemci SDK temel URL'si |
+| `HTMLTOPDF_MAX_CONCURRENCY` | İşlemci sayısı | Aynı anda çalışan en fazla dönüşüm sayısı. Fazlası sırada bekler; büyük belgelerde Chromium'un belleği tüketmesini önlemek için düşürülebilir. IIS'te `web.config` içindeki `<aspNetCore>` öğesinin `<environmentVariables>` bölümüyle verilir |
 
 ## PDF Çıktı Ayarları
 
@@ -506,6 +507,13 @@ Health check endpoint'i, Chromium tarayıcısının bağlantı durumunu da rapor
   ]
 }
 ```
+
+| `chromium` durumu | Anlamı |
+|-------------------|--------|
+| `Healthy` | Tarayıcı ve Playwright sürücüsü komutlara yanıt veriyor |
+| `Degraded` | Tarayıcı henüz başlatılmadı, bağlantısı koptuğu için kapatıldı veya yoğunluk nedeniyle zamanında yanıt vermedi. İlk istekte tarayıcı otomatik (yeniden) başlatılır; örneğin trafikten çıkarılması gerekmez |
+
+Sağlık kontrolü HTTP 200 döndüğü sürece örnek trafik almaya devam eder; tarayıcı sorunları kendiliğinden giderildiği için Chromium kontrolü `Unhealthy` (HTTP 503) dönmez.
 
 > **Kubernetes** ortamında `/health` endpoint'ini `livenessProbe` ve `readinessProbe` olarak kullanabilirsiniz.
 
