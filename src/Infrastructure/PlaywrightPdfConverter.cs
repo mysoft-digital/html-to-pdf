@@ -14,30 +14,65 @@ namespace MERSEL.Services.HtmlToPdf.Infrastructure;
 /// Playwright (Chromium) tabanlı HTML → PDF dönüşüm servisi.
 /// Tarayıcı örneği uygulama ömrü boyunca tekil tutulur (Singleton).
 /// Her dönüşüm izolasyon için yeni bir tarayıcı bağlamı (context) oluşturur.
+/// Aynı anda çalışan dönüşüm sayısı <see cref="MaxConcurrency"/> ile sınırlanır;
+/// tarayıcı veya Playwright sürücüsü kapanırsa bir sonraki istekte yeniden başlatılır.
 /// </summary>
 public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposable
 {
     private readonly ILogger<PlaywrightPdfConverter> _logger;
     private readonly HtmlToPdfMetrics? _metrics;
     private readonly SemaphoreSlim _initLock = new(1, 1);
+    private readonly SemaphoreSlim _conversionLimiter;
 
     private IPlaywright? _playwright;
     private IBrowser? _browser;
+    private bool _disposed;
     private static bool _browserInstalled;
 
-    public PlaywrightPdfConverter(ILogger<PlaywrightPdfConverter> logger, HtmlToPdfMetrics? metrics = null)
+    /// <summary>
+    /// Tarayıcıyı kapatma ve sağlık yoklaması gibi yardımcı işlemlerin en uzun bekleme süresi.
+    /// Yanıt vermeyen bir tarayıcı veya sürücü yüzünden kilidin süresiz tutulmasını önler.
+    /// </summary>
+    private static readonly TimeSpan BrowserOperationTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Dönüştürücüyü oluşturur. Tarayıcı ilk dönüşüm isteğinde başlatılır.
+    /// </summary>
+    /// <param name="logger">Logger</param>
+    /// <param name="metrics">İsteğe bağlı metrik kaydedici</param>
+    /// <param name="maxConcurrency">
+    /// Aynı anda çalışabilecek en fazla dönüşüm sayısı. Verilmezse
+    /// <c>HTMLTOPDF_MAX_CONCURRENCY</c> ortam değişkeni, o da yoksa işlemci sayısı kullanılır.
+    /// </param>
+    public PlaywrightPdfConverter(
+        ILogger<PlaywrightPdfConverter> logger,
+        HtmlToPdfMetrics? metrics = null,
+        int? maxConcurrency = null)
     {
         _logger = logger;
         _metrics = metrics;
+        MaxConcurrency = ResolveMaxConcurrency(maxConcurrency);
+        _conversionLimiter = new SemaphoreSlim(MaxConcurrency, MaxConcurrency);
     }
 
     /// <summary>
     /// Chromium tarayıcısının bağlı ve hazır olup olmadığını döner.
-    /// Sağlık kontrolü (health check) tarafından kullanılır.
+    /// Playwright sürücüsünün kapanmasını algılamaz; bunun için <see cref="IsBrowserResponsiveAsync"/> kullanılmalıdır.
     /// </summary>
     public bool IsBrowserConnected => _browser is { IsConnected: true };
 
+    /// <summary>
+    /// Tarayıcının en az bir kez başlatılıp başlatılmadığını döner.
+    /// </summary>
+    public bool IsBrowserStarted => _browser is not null;
+
+    /// <summary>
+    /// Aynı anda çalışabilecek en fazla dönüşüm sayısı. Sınırı aşan istekler sırada bekler.
+    /// </summary>
+    public int MaxConcurrency { get; }
+
     private const string AutoInstallEnvVar = "PLAYWRIGHT_AUTO_INSTALL";
+    private const string MaxConcurrencyEnvVar = "HTMLTOPDF_MAX_CONCURRENCY";
 
     /// <summary>
     /// Chromium tarayıcısının yüklü olup olmadığını kontrol eder,
@@ -87,23 +122,15 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     public async Task<byte[]> ConvertAsync(byte[] htmlContent, PdfConvertOptions options, CancellationToken ct = default)
     {
         using var activity = HtmlToPdfMetrics.ActivitySource.StartActivity("ConvertSingle");
+        await WaitForConversionSlotAsync(ct);
         _metrics?.IncrementActive();
         var sw = Stopwatch.StartNew();
 
         try
         {
             var pdfOptions = BuildPdfOptions(options);
-            var browser = await GetBrowserAsync();
-            await using var context = await browser.NewContextAsync();
-            var page = await context.NewPageAsync();
-
-            await LoadHtmlAsync(page, htmlContent, options);
-
-            if (options.SmartShrinking)
-                await ApplySmartShrinkingAsync(page, options, pdfOptions);
-
-            var pdfBytes = await page.PdfAsync(pdfOptions);
-            await page.CloseAsync();
+            var pdfBytes = await RunInNewContextAsync(
+                context => RenderSingleAsync(context, htmlContent, options, pdfOptions), ct);
 
             sw.Stop();
             _metrics?.RecordConversion("single", sw.Elapsed.TotalMilliseconds, pdfBytes.Length);
@@ -113,6 +140,14 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
                 sw.Elapsed.TotalMilliseconds.ToString("F1"), pdfBytes.Length);
 
             return pdfBytes;
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            sw.Stop();
+            activity?.SetStatus(ActivityStatusCode.Error, "İstek iptal edildi");
+            _logger.LogWarning(ex, "Tekli PDF dönüşümü istek iptal edildiği için durduruldu ({Sure}ms)",
+                sw.Elapsed.TotalMilliseconds.ToString("F1"));
+            throw new OperationCanceledException("PDF dönüşümü iptal edildi.", ex, ct);
         }
         catch (Exception ex)
         {
@@ -125,6 +160,7 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
         finally
         {
             _metrics?.DecrementActive();
+            _conversionLimiter.Release();
         }
     }
 
@@ -145,37 +181,15 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
 
         using var activity = HtmlToPdfMetrics.ActivitySource.StartActivity("ConvertAndMerge");
         activity?.SetTag("html.count", htmlList.Count);
+        await WaitForConversionSlotAsync(ct);
         _metrics?.IncrementActive();
         var sw = Stopwatch.StartNew();
 
         try
         {
             var pdfOptions = BuildPdfOptions(options);
-            var pdfBytesList = new List<byte[]>(htmlList.Count);
-            var browser = await GetBrowserAsync();
-            await using var context = await browser.NewContextAsync();
-
-            foreach (var htmlContent in htmlList)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                var page = await context.NewPageAsync();
-                await LoadHtmlAsync(page, htmlContent, options);
-
-                // Her belge farklı genişlikte olabileceği için her seferinde ölçülür
-                if (options.SmartShrinking)
-                {
-                    var pagePdfOptions = BuildPdfOptions(options);
-                    await ApplySmartShrinkingAsync(page, options, pagePdfOptions);
-                    pdfBytesList.Add(await page.PdfAsync(pagePdfOptions));
-                }
-                else
-                {
-                    pdfBytesList.Add(await page.PdfAsync(pdfOptions));
-                }
-
-                await page.CloseAsync();
-            }
+            var pdfBytesList = await RunInNewContextAsync(
+                context => RenderEachAsync(context, htmlList, options, pdfOptions, ct), ct);
 
             var mergedPdf = MergePdfs(pdfBytesList);
 
@@ -187,6 +201,14 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
                 htmlList.Count, sw.Elapsed.TotalMilliseconds.ToString("F1"), mergedPdf.Length);
 
             return mergedPdf;
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            sw.Stop();
+            activity?.SetStatus(ActivityStatusCode.Error, "İstek iptal edildi");
+            _logger.LogWarning(ex, "PDF birleştirme dönüşümü istek iptal edildiği için durduruldu ({Adet} HTML, {Sure}ms)",
+                htmlList.Count, sw.Elapsed.TotalMilliseconds.ToString("F1"));
+            throw new OperationCanceledException("PDF dönüşümü iptal edildi.", ex, ct);
         }
         catch (Exception ex)
         {
@@ -200,7 +222,63 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
         finally
         {
             _metrics?.DecrementActive();
+            _conversionLimiter.Release();
         }
+    }
+
+    // ── Sayfa Render ────────────────────────────────────────────────
+
+    /// <summary>
+    /// Tek bir HTML belgesini verilen bağlamda PDF'e dönüştürür.
+    /// </summary>
+    private async Task<byte[]> RenderSingleAsync(
+        IBrowserContext context, byte[] htmlContent, PdfConvertOptions options, PagePdfOptions pdfOptions)
+    {
+        var page = await context.NewPageAsync();
+
+        await LoadHtmlAsync(page, htmlContent, options);
+
+        if (options.SmartShrinking)
+            await ApplySmartShrinkingAsync(page, options, pdfOptions);
+
+        var pdfBytes = await page.PdfAsync(pdfOptions);
+        await page.CloseAsync();
+
+        return pdfBytes;
+    }
+
+    /// <summary>
+    /// HTML belgelerini aynı bağlamda sırayla PDF'e dönüştürür; birleştirme için kullanılır.
+    /// </summary>
+    private async Task<List<byte[]>> RenderEachAsync(
+        IBrowserContext context, List<byte[]> htmlList, PdfConvertOptions options, PagePdfOptions pdfOptions,
+        CancellationToken ct)
+    {
+        var pdfBytesList = new List<byte[]>(htmlList.Count);
+
+        foreach (var htmlContent in htmlList)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var page = await context.NewPageAsync();
+            await LoadHtmlAsync(page, htmlContent, options);
+
+            // Her belge farklı genişlikte olabileceği için her seferinde ölçülür
+            if (options.SmartShrinking)
+            {
+                var pagePdfOptions = BuildPdfOptions(options);
+                await ApplySmartShrinkingAsync(page, options, pagePdfOptions);
+                pdfBytesList.Add(await page.PdfAsync(pagePdfOptions));
+            }
+            else
+            {
+                pdfBytesList.Add(await page.PdfAsync(pdfOptions));
+            }
+
+            await page.CloseAsync();
+        }
+
+        return pdfBytesList;
     }
 
     // ── HTML Yükleme (JavaScript delay + network idle desteği) ──────
@@ -418,18 +496,27 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
 
     /// <summary>
     /// Chromium tarayıcı örneğini getirir. İlk çağrıda lazy olarak başlatılır.
+    /// Bağlantısı kopmuş bir önceki örnek varsa kaynakları serbest bırakılıp yenisi başlatılır.
     /// Double-check locking ile thread-safe'dir.
     /// </summary>
     private async Task<IBrowser> GetBrowserAsync()
     {
-        if (_browser is { IsConnected: true })
-            return _browser;
+        // Alan yerel kopyadan okunur: kilitsiz okumada başka bir istek alanı null yapabilir
+        var current = _browser;
+        if (current is { IsConnected: true })
+            return current;
 
         await _initLock.WaitAsync();
         try
         {
-            if (_browser is { IsConnected: true })
-                return _browser;
+            current = _browser;
+            if (current is { IsConnected: true })
+                return current;
+
+            if (current is not null)
+                _logger.LogWarning("Chromium tarayıcısının bağlantısı koptu; tarayıcı yeniden başlatılacak");
+
+            await ReleaseBrowserResourcesAsync();
 
             EnsureBrowserInstalled(_logger);
 
@@ -452,18 +539,312 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     }
 
     /// <summary>
+    /// Yeni bir tarayıcı bağlamı açar, verilen işi bu bağlamda çalıştırır ve bağlamı kapatır.
+    /// <para>
+    /// İstek iptal edildiğinde bağlam hemen kapatılır; Chromium işi bırakır ve belleği serbest kalır.
+    /// Playwright çağrıları iptal belirteci almaz ve sürücü yanıt vermezse hiç tamamlanmayabilir;
+    /// bu yüzden iptalde iş beklenmez ve eşzamanlılık yuvası serbest bırakılır.
+    /// </para>
+    /// </summary>
+    private async Task<T> RunInNewContextAsync<T>(Func<IBrowserContext, Task<T>> work, CancellationToken ct)
+    {
+        var context = await CreateContextAsync(ct);
+
+        try
+        {
+            using var cancellation = ct.Register(() => _ = CloseContextQuietlyAsync(context));
+
+            var workTask = work(context);
+
+            try
+            {
+                return await workTask.WaitAsync(ct);
+            }
+            catch (OperationCanceledException) when (!workTask.IsCompleted)
+            {
+                // Arka planda biten işin hatası gözlenmemiş görev olarak kalmasın
+                _ = workTask.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted,
+                    TaskScheduler.Default);
+                throw;
+            }
+        }
+        finally
+        {
+            await CloseContextQuietlyAsync(context);
+        }
+    }
+
+    /// <summary>
+    /// Dönüşüm için yeni bir tarayıcı bağlamı oluşturur.
+    /// <para>
+    /// Bağlam oluşturma, tarayıcıya iş verilmeden önceki ilk çağrıdır. Burada alınan hata veya
+    /// zaman aşımı, tarayıcının ya da Playwright sürücüsünün bu istekten önce kullanılamaz hale
+    /// geldiğini gösterir. Sürücü süreci kapandığında <see cref="IBrowser.IsConnected"/> <c>true</c>
+    /// kalmaya devam eder; bu yüzden tarayıcı yeniden başlatılır ve bağlam bir kez daha oluşturulur.
+    /// İçerik yüklendikten sonraki hatalarda yeniden deneme yapılmaz: aynı belge tarayıcıyı yeniden çökertebilir.
+    /// </para>
+    /// </summary>
+    private async Task<IBrowserContext> CreateContextAsync(CancellationToken ct)
+    {
+        var browser = await GetBrowserAsync();
+
+        try
+        {
+            return await NewContextWithTimeoutAsync(browser, ct);
+        }
+        catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
+        {
+            _logger.LogWarning(ex,
+                "Chromium tarayıcısına veya Playwright sürücüsüne ulaşılamıyor; tarayıcı yeniden başlatılıyor");
+
+            await ResetBrowserAsync(browser);
+            browser = await GetBrowserAsync();
+            return await NewContextWithTimeoutAsync(browser, ct);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="BrowserOperationTimeout"/> süresi içinde yeni bir bağlam açar.
+    /// Süre dolduktan sonra oluşan bağlam açık kalmasın diye kapatılır.
+    /// </summary>
+    private async Task<IBrowserContext> NewContextWithTimeoutAsync(IBrowser browser, CancellationToken ct)
+    {
+        var contextTask = browser.NewContextAsync();
+
+        try
+        {
+            return await contextTask.WaitAsync(BrowserOperationTimeout, ct);
+        }
+        catch when (!contextTask.IsCompleted)
+        {
+            _ = contextTask.ContinueWith(
+                t =>
+                {
+                    if (t.IsCompletedSuccessfully)
+                        _ = CloseContextQuietlyAsync(t.Result);
+                    else
+                        _ = t.Exception; // gözlenmemiş görev hatası kalmasın
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Tarayıcı yoklamasının sonucu.
+    /// </summary>
+    internal enum BrowserProbeResult
+    {
+        /// <summary>Tarayıcı henüz başlatılmadı.</summary>
+        NotStarted,
+
+        /// <summary>Tarayıcı ve Playwright sürücüsü komutlara yanıt veriyor.</summary>
+        Responsive,
+
+        /// <summary>Tarayıcının veya Playwright sürücüsünün bağlantısı kopmuş.</summary>
+        Unreachable,
+
+        /// <summary>Tarayıcı süresi içinde yanıt vermedi; yoğunluk nedeniyle olabilir.</summary>
+        TimedOut
+    }
+
+    /// <summary>
+    /// Chromium tarayıcısının ve Playwright sürücüsünün komutlara yanıt verip vermediğini
+    /// boş bir bağlam açıp kapatarak yoklar. Tarayıcı hiç başlatılmadıysa <c>false</c> döner.
+    /// Tarayıcının durumunu değiştirmez.
+    /// </summary>
+    public async Task<bool> IsBrowserResponsiveAsync(CancellationToken ct = default)
+        => await ProbeBrowserAsync(_browser, ct) == BrowserProbeResult.Responsive;
+
+    /// <summary>
+    /// Sağlık kontrolü için tarayıcıyı yoklar. Bağlantı kopmuşsa tarayıcının kaynaklarını
+    /// serbest bırakır; böylece trafik gelmese de durum kendiliğinden "başlatılmadı"ya döner
+    /// ve ilk istekte tarayıcı yeniden başlatılır. Zaman aşımında tarayıcıya dokunulmaz:
+    /// yoğunluk altında çalışan dönüşümlerin kesilmemesi gerekir.
+    /// </summary>
+    internal async Task<BrowserProbeResult> CheckBrowserHealthAsync(CancellationToken ct)
+    {
+        var browser = _browser;
+        var result = await ProbeBrowserAsync(browser, ct);
+
+        if (result == BrowserProbeResult.Unreachable && browser is not null)
+        {
+            _logger.LogWarning("Sağlık kontrolünde Chromium tarayıcısına veya Playwright sürücüsüne ulaşılamadı; " +
+                               "tarayıcı kapatılıyor, ilk istekte yeniden başlatılacak");
+            await ResetBrowserAsync(browser);
+        }
+
+        return result;
+    }
+
+    private async Task<BrowserProbeResult> ProbeBrowserAsync(IBrowser? browser, CancellationToken ct)
+    {
+        if (browser is null)
+            return BrowserProbeResult.NotStarted;
+
+        if (!browser.IsConnected)
+            return BrowserProbeResult.Unreachable;
+
+        try
+        {
+            var context = await NewContextWithTimeoutAsync(browser, ct);
+            await CloseContextQuietlyAsync(context);
+            return BrowserProbeResult.Responsive;
+        }
+        catch (PlaywrightException)
+        {
+            return BrowserProbeResult.Unreachable;
+        }
+        catch (TimeoutException)
+        {
+            return BrowserProbeResult.TimedOut;
+        }
+    }
+
+    /// <summary>
+    /// Kullanılamaz hale gelen tarayıcının kaynaklarını serbest bırakır; bir sonraki
+    /// <see cref="GetBrowserAsync"/> çağrısı yeni bir tarayıcı başlatır.
+    /// Aynı tarayıcı için eş zamanlı gelen çağrılardan yalnızca ilki işlem yapar.
+    /// </summary>
+    private async Task ResetBrowserAsync(IBrowser failedBrowser)
+    {
+        await _initLock.WaitAsync();
+        try
+        {
+            if (!ReferenceEquals(_browser, failedBrowser))
+                return;
+
+            await ReleaseBrowserResourcesAsync();
+        }
+        finally
+        {
+            _initLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Mevcut tarayıcıyı kapatır ve Playwright sürücüsünü sonlandırır.
+    /// Tarayıcı veya sürücü zaten kapanmışsa oluşan hatalar yutulur.
+    /// Çağıran taraf <see cref="_initLock"/> kilidini tutmalıdır.
+    /// </summary>
+    private async Task ReleaseBrowserResourcesAsync()
+    {
+        var browser = _browser;
+        var playwright = _playwright;
+        _browser = null;
+        _playwright = null;
+
+        if (browser is not null)
+        {
+            try
+            {
+                await browser.CloseAsync().WaitAsync(BrowserOperationTimeout);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Chromium tarayıcısı kapatılamadı; zaten kapanmış olabilir");
+            }
+        }
+
+        if (playwright is not null)
+        {
+            try
+            {
+                // Dispose, sürücü sürecinin kapanmasını eşzamanlı bekler; yanıt vermeyen sürücü kilidi tutmasın
+                await Task.Run(playwright.Dispose).WaitAsync(BrowserOperationTimeout);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Playwright sürücüsü kapatılamadı");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tarayıcı bağlamını kapatır. Bağlam, tarayıcı veya sürücü zaten kapanmışsa oluşan hata yutulur;
+    /// böylece asıl dönüşüm hatası kapatma hatasıyla örtülmez.
+    /// </summary>
+    private async Task CloseContextQuietlyAsync(IBrowserContext context)
+    {
+        try
+        {
+            await context.CloseAsync().WaitAsync(BrowserOperationTimeout);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Tarayıcı bağlamı kapatılamadı; tarayıcı veya sürücü kapanmış olabilir");
+        }
+    }
+
+    // ── Eşzamanlılık ────────────────────────────────────────────────
+
+    /// <summary>
+    /// Bir dönüşüm yuvası boşalana kadar bekler.
+    /// Önceden iptal edilmiş istekte <see cref="SemaphoreSlim"/> alt tür olan
+    /// <see cref="TaskCanceledException"/> fırlatır; mevcut sözleşmeyi korumak için
+    /// bu durumda doğrudan <see cref="OperationCanceledException"/> fırlatılır.
+    /// </summary>
+    private async Task WaitForConversionSlotAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        await _conversionLimiter.WaitAsync(ct);
+    }
+
+    /// <summary>
+    /// Eşzamanlı dönüşüm sınırını belirler: önce parametre, sonra
+    /// <c>HTMLTOPDF_MAX_CONCURRENCY</c> ortam değişkeni, en son işlemci sayısı.
+    /// </summary>
+    private int ResolveMaxConcurrency(int? configured)
+    {
+        if (configured is not null)
+        {
+            if (configured <= 0)
+                throw new ArgumentOutOfRangeException("maxConcurrency", configured, "Eşzamanlı dönüşüm sınırı 0'dan büyük olmalıdır.");
+
+            return configured.Value;
+        }
+
+        var raw = Environment.GetEnvironmentVariable(MaxConcurrencyEnvVar);
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value > 0)
+                return value;
+
+            _logger.LogWarning(
+                "{Degisken} değeri geçersiz ({Deger}); işlemci sayısı ({Varsayilan}) kullanılacak",
+                MaxConcurrencyEnvVar, raw, Environment.ProcessorCount);
+        }
+
+        return Environment.ProcessorCount;
+    }
+
+    /// <summary>
     /// Tarayıcı ve Playwright kaynaklarını serbest bırakır.
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (_browser is not null)
+        if (_disposed)
+            return;
+
+        _disposed = true;
+
+        await _initLock.WaitAsync();
+        try
         {
-            await _browser.CloseAsync();
-            _browser = null;
+            await ReleaseBrowserResourcesAsync();
+        }
+        finally
+        {
+            _initLock.Release();
         }
 
-        _playwright?.Dispose();
-        _playwright = null;
-        _initLock.Dispose();
+        // Semaforlar dispose edilmez: devam eden istekler finally bloğunda Release çağırır.
+        // AvailableWaitHandle kullanılmadığı için yönetilmeyen kaynak tutmazlar.
     }
 }

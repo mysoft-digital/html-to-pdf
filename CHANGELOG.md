@@ -2,6 +2,26 @@
 
 Bu proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
+## [Unreleased]
+
+### Eklenenler
+
+- **Eşzamanlılık sınırı**: Aynı anda çalışan dönüşüm sayısı `HTMLTOPDF_MAX_CONCURRENCY` ortam değişkeniyle sınırlanır (varsayılan: işlemci sayısı); fazlası sırada bekler
+
+### Düzeltmeler
+
+- Playwright sürücü süreci kapandığında tarayıcı bağlı görünmeye devam ettiği için servis yeniden başlatılana kadar tüm dönüşümlerin başarısız olması giderildi; tarayıcı bir sonraki istekte yeniden başlatılır
+- Çöken tarayıcı yeniden başlatılırken önceki Playwright sürücüsü kapatılmıyordu
+- İstek iptal edildiğinde (istemci bağlantıyı kapattığında) dönüşüm durdurulur ve tarayıcı belleği serbest bırakılır
+- Tarayıcı bağlamı kapatılırken oluşan hata asıl dönüşüm hatasını örtmüyor
+- Sağlık kontrolü, Playwright sürücüsü kapanmışken `Healthy` dönmüyor; bağlantısı kopan tarayıcıyı kapatır, ilk istekte yeniden başlatılır
+
+### Davranış Değişiklikleri
+
+- Eşzamanlı dönüşüm sayısı varsayılan olarak işlemci sayısıyla sınırlıdır (önceden sınırsızdı); yoğun anlarda istekler sırada bekleyebilir
+- Önceden iptal edilmiş `CancellationToken` ile çağrılan `ConvertAsync` artık dönüşüme başlamadan `OperationCanceledException` fırlatır
+- Sağlık kontrolü tarayıcıyı boş bir bağlam açıp kapatarak yoklar; tarayıcı sorunlarında `Degraded` döner
+
 ## [1.1.0] - 2026-02-09
 
 ### Eklenenler
