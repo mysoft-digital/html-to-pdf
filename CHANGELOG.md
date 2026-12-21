@@ -7,6 +7,7 @@ Bu proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 ### Eklenenler
 
 - **Eşzamanlılık sınırı**: Aynı anda çalışan dönüşüm sayısı `HTMLTOPDF_MAX_CONCURRENCY` ortam değişkeniyle sınırlanır (varsayılan: işlemci sayısı); fazlası sırada bekler
+- **Sayfa işlemi süresi**: HTML yükleme gibi sayfa işlemlerinin süresi `HTMLTOPDF_PAGE_TIMEOUT_MS` ortam değişkeniyle ayarlanabilir (varsayılan: 30 sn, Playwright varsayılanı)
 
 ### Düzeltmeler
 

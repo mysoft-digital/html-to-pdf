@@ -44,14 +44,20 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     /// Aynı anda çalışabilecek en fazla dönüşüm sayısı. Verilmezse
     /// <c>HTMLTOPDF_MAX_CONCURRENCY</c> ortam değişkeni, o da yoksa işlemci sayısı kullanılır.
     /// </param>
+    /// <param name="pageTimeoutMs">
+    /// HTML yükleme gibi sayfa işlemlerinin en uzun süresi (milisaniye, <c>0</c> = sınırsız).
+    /// Verilmezse <c>HTMLTOPDF_PAGE_TIMEOUT_MS</c> ortam değişkeni, o da yoksa Playwright varsayılanı (30 sn) kullanılır.
+    /// </param>
     public PlaywrightPdfConverter(
         ILogger<PlaywrightPdfConverter> logger,
         HtmlToPdfMetrics? metrics = null,
-        int? maxConcurrency = null)
+        int? maxConcurrency = null,
+        int? pageTimeoutMs = null)
     {
         _logger = logger;
         _metrics = metrics;
         MaxConcurrency = ResolveMaxConcurrency(maxConcurrency);
+        PageTimeoutMs = ResolvePageTimeout(pageTimeoutMs);
         _conversionLimiter = new SemaphoreSlim(MaxConcurrency, MaxConcurrency);
     }
 
@@ -71,8 +77,21 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     /// </summary>
     public int MaxConcurrency { get; }
 
+    /// <summary>
+    /// HTML yükleme (<c>SetContentAsync</c>), ağ bekleme ve sayfa içi betik çalıştırma gibi
+    /// sayfa işlemlerinin en uzun süresi (milisaniye). <c>0</c> süre sınırını kaldırır.
+    /// PDF oluşturma adımı (<c>PdfAsync</c>) ve <c>JavaScriptDelayMs</c> beklemesi bu süreden etkilenmez.
+    /// </summary>
+    public int PageTimeoutMs { get; }
+
     private const string AutoInstallEnvVar = "PLAYWRIGHT_AUTO_INSTALL";
     private const string MaxConcurrencyEnvVar = "HTMLTOPDF_MAX_CONCURRENCY";
+    private const string PageTimeoutEnvVar = "HTMLTOPDF_PAGE_TIMEOUT_MS";
+
+    /// <summary>
+    /// Playwright'ın varsayılan sayfa işlemi süresi (milisaniye).
+    /// </summary>
+    private const int DefaultPageTimeoutMs = 30_000;
 
     /// <summary>
     /// Chromium tarayıcısının yüklü olup olmadığını kontrol eder,
@@ -552,6 +571,9 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
 
         try
         {
+            // Bağlamdaki tüm sayfalar için geçerlidir; tekli ve birleştirme dönüşümleri aynı süreyi kullanır
+            context.SetDefaultTimeout(PageTimeoutMs);
+
             using var cancellation = ct.Register(() => _ = CloseContextQuietlyAsync(context));
 
             var workTask = work(context);
@@ -822,6 +844,35 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
         }
 
         return Environment.ProcessorCount;
+    }
+
+    /// <summary>
+    /// Sayfa işlemi süresini belirler: önce parametre, sonra
+    /// <c>HTMLTOPDF_PAGE_TIMEOUT_MS</c> ortam değişkeni, en son Playwright varsayılanı (30 sn).
+    /// </summary>
+    private int ResolvePageTimeout(int? configured)
+    {
+        if (configured is not null)
+        {
+            if (configured < 0)
+                throw new ArgumentOutOfRangeException("pageTimeoutMs", configured, "Sayfa işlemi süresi negatif olamaz.");
+
+            return configured.Value;
+        }
+
+        var raw = Environment.GetEnvironmentVariable(PageTimeoutEnvVar);
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) && value >= 0)
+                return value;
+
+            _logger.LogWarning(
+                "{Degisken} değeri geçersiz ({Deger}); varsayılan süre ({Varsayilan} ms) kullanılacak",
+                PageTimeoutEnvVar, raw, DefaultPageTimeoutMs);
+        }
+
+        return DefaultPageTimeoutMs;
     }
 
     /// <summary>
