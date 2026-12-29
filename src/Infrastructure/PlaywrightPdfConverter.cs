@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using MERSEL.Services.HtmlToPdf.Application.Interfaces;
 using MERSEL.Services.HtmlToPdf.Application.Models;
 using MERSEL.Services.HtmlToPdf.Infrastructure.Diagnostics;
@@ -16,6 +17,7 @@ namespace MERSEL.Services.HtmlToPdf.Infrastructure;
 /// Her dönüşüm izolasyon için yeni bir tarayıcı bağlamı (context) oluşturur.
 /// Aynı anda çalışan dönüşüm sayısı <see cref="MaxConcurrency"/> ile sınırlanır;
 /// tarayıcı veya Playwright sürücüsü kapanırsa bir sonraki istekte yeniden başlatılır.
+/// Sayfalar internete ulaşabilir, iç ağa ulaşamaz (<see cref="InternetGateway"/>).
 /// </summary>
 public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposable
 {
@@ -25,6 +27,7 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     private readonly SemaphoreSlim _conversionLimiter;
 
     private IPlaywright? _playwright;
+    private InternetGateway? _internetGateway;
     private IBrowser? _browser;
     private bool _disposed;
     private static bool _browserInstalled;
@@ -83,6 +86,11 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     /// PDF oluşturma adımı (<c>PdfAsync</c>) ve <c>JavaScriptDelayMs</c> beklemesi bu süreden etkilenmez.
     /// </summary>
     public int PageTimeoutMs { get; }
+
+    /// <summary>
+    /// Sayfaların bağlanamayacağı adresler. Yalnızca testlerde değiştirilir: test sunucusu aynı makinededir.
+    /// </summary>
+    internal Func<IPAddress, bool> IsBlockedAddress { get; init; } = InternetGateway.IsInternal;
 
     private const string AutoInstallEnvVar = "PLAYWRIGHT_AUTO_INSTALL";
     private const string MaxConcurrencyEnvVar = "HTMLTOPDF_MAX_CONCURRENCY";
@@ -541,11 +549,12 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
 
             _logger.LogInformation("Playwright Chromium tarayıcısı başlatılıyor...");
 
+            _internetGateway ??= InternetGateway.Start(_logger, IsBlockedAddress);
             _playwright = await Playwright.CreateAsync();
             _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
             {
                 Headless = true,
-                Args = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage"]
+                Args = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", .. _internetGateway.BrowserArgs]
             });
 
             _logger.LogInformation("Playwright Chromium tarayıcısı başarıyla başlatıldı");
@@ -889,6 +898,9 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
         try
         {
             await ReleaseBrowserResourcesAsync();
+
+            if (_internetGateway is not null)
+                await _internetGateway.DisposeAsync();
         }
         finally
         {
