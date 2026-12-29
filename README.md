@@ -349,6 +349,8 @@ dotnet test tests/Api.Tests
 | `HTMLTOPDF_MAX_CONCURRENCY` | İşlemci sayısı | Aynı anda çalışan en fazla dönüşüm sayısı. Fazlası sırada bekler; büyük belgelerde Chromium'un belleği tüketmesini önlemek için düşürülebilir. IIS'te `web.config` içindeki `<aspNetCore>` öğesinin `<environmentVariables>` bölümüyle verilir |
 | `HTMLTOPDF_PAGE_TIMEOUT_MS` | `30000` | HTML yükleme (dış kaynaklar dahil), ağ bekleme ve sayfa içi betik gibi sayfa işlemlerinin en uzun süresi (ms). `0` süre sınırını kaldırır. PDF oluşturma adımı ve `javaScriptDelayMs` beklemesi bu süreden etkilenmez. İstemcinin zaman aşımından kısa tutulmalıdır |
 
+Belgeler internetteki kaynakları (görsel, yazı tipi, stil) yükleyebilir; iç ağdaki ve servisin kendi makinesindeki adreslere bağlanamaz. Engellenen sunucunun adı uyarı olarak loglanır, belge o kaynak olmadan dönüştürülür. Chromium sistemde tanımlı vekil sunucuyu kullanmaz, internete doğrudan çıkar.
+
 ## PDF Çıktı Ayarları
 
 Varsayılan PDF render ayarları:

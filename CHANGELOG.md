@@ -8,6 +8,7 @@ Bu proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
 - **Eşzamanlılık sınırı**: Aynı anda çalışan dönüşüm sayısı `HTMLTOPDF_MAX_CONCURRENCY` ortam değişkeniyle sınırlanır (varsayılan: işlemci sayısı); fazlası sırada bekler
 - **Sayfa işlemi süresi**: HTML yükleme gibi sayfa işlemlerinin süresi `HTMLTOPDF_PAGE_TIMEOUT_MS` ortam değişkeniyle ayarlanabilir (varsayılan: 30 sn, Playwright varsayılanı)
+- **İç ağ engeli**: Belgeler internetteki kaynakları yükleyebilir, iç ağdaki ve servisin kendi makinesindeki adreslere bağlanamaz (IP ile yazılan adres, iç ağa çözülen alan adı ve yönlendirme dahil). Belge o kaynak olmadan dönüştürülür, sunucu adı uyarı olarak loglanır
 
 ### Düzeltmeler
 

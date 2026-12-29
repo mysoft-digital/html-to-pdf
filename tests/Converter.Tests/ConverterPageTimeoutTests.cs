@@ -44,7 +44,7 @@ public class ConverterPageTimeoutTests
         // Tarayıcı önceden başlatılır; başlatma süresi ölçüme girmesin.
         await using var server = DelayedHttpServer.Start(TimeSpan.FromSeconds(10));
         await using var converter = new PlaywrightPdfConverter(
-            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 1_000);
+            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 1_000) { IsBlockedAddress = _ => false };
         await converter.ConvertAsync(HtmlSamples.ToBytes(HtmlSamples.MinimalHtml));
 
         // Act
@@ -62,7 +62,7 @@ public class ConverterPageTimeoutTests
         // Arrange — kaynak 2 sn sonra yanıt verir, süre 10 sn
         await using var server = DelayedHttpServer.Start(TimeSpan.FromSeconds(2));
         await using var converter = new PlaywrightPdfConverter(
-            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 10_000);
+            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 10_000) { IsBlockedAddress = _ => false };
 
         // Act
         var pdfBytes = await converter.ConvertAsync(server.HtmlWithSlowImage);
@@ -77,7 +77,7 @@ public class ConverterPageTimeoutTests
         // Arrange
         await using var server = DelayedHttpServer.Start(TimeSpan.FromSeconds(3));
         await using var converter = new PlaywrightPdfConverter(
-            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 1_000);
+            NullLogger<PlaywrightPdfConverter>.Instance, pageTimeoutMs: 1_000) { IsBlockedAddress = _ => false };
 
         // Act
         var act = async () => await converter.ConvertAndMergeAsync(
