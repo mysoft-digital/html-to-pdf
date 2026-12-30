@@ -174,7 +174,7 @@ public class ConverterResilienceTests
     /// aynı durumu oluşturur: bağlantı kapanır, ancak tarayıcı nesnesi bağlı görünmeye devam eder.
     /// Sürücü süreci Playwright tarafından dışarı açılmadığı için özel alana yansıma ile erişilir.
     /// </summary>
-    private static void StopPlaywrightDriver(PlaywrightPdfConverter converter)
+    internal static void StopPlaywrightDriver(PlaywrightPdfConverter converter)
     {
         var field = typeof(PlaywrightPdfConverter).GetField("_playwright", BindingFlags.Instance | BindingFlags.NonPublic)
                     ?? throw new InvalidOperationException("_playwright alanı bulunamadı");
