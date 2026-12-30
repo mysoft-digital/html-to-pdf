@@ -28,7 +28,7 @@ PDF oluşturma, CPU ve bellek yoğun bir işlemdir. Bu servisi **bağımsız bir
 - **İstemci SDK'sı** — .NET tüketicileri için hazır NuGet paketi
 - **Scalar API Dokümantasyonu** — `/scalar/v1` adresinde etkileşimli API referansı
 - **Docker Hazır** — Sağlık kontrolü dahil üretime hazır Dockerfile
-- **Kapsamlı Testler** — 73 test (birim, entegrasyon, performans/stres — gerçek e-fatura şablonlarıyla)
+- **Kapsamlı Testler** — 121 test (birim, entegrasyon, performans/stres — gerçek e-fatura şablonlarıyla)
 
 ## Mimari
 
@@ -349,7 +349,11 @@ dotnet test tests/Api.Tests
 | `HTMLTOPDF_MAX_CONCURRENCY` | İşlemci sayısı | Aynı anda çalışan en fazla dönüşüm sayısı. Fazlası sırada bekler; büyük belgelerde Chromium'un belleği tüketmesini önlemek için düşürülebilir. IIS'te `web.config` içindeki `<aspNetCore>` öğesinin `<environmentVariables>` bölümüyle verilir |
 | `HTMLTOPDF_PAGE_TIMEOUT_MS` | `30000` | HTML yükleme (dış kaynaklar dahil), ağ bekleme ve sayfa içi betik gibi sayfa işlemlerinin en uzun süresi (ms). `0` süre sınırını kaldırır. PDF oluşturma adımı ve `javaScriptDelayMs` beklemesi bu süreden etkilenmez. İstemcinin zaman aşımından kısa tutulmalıdır |
 
-Belgeler internetteki kaynakları (görsel, yazı tipi, stil) yükleyebilir; iç ağdaki ve servisin kendi makinesindeki adreslere bağlanamaz. Engellenen sunucunun adı uyarı olarak loglanır, belge o kaynak olmadan dönüştürülür. Chromium sistemde tanımlı vekil sunucuyu kullanmaz, internete doğrudan çıkar.
+Belgeler internetteki kaynakları (görsel, yazı tipi, stil) yükleyebilir; iç ağdaki ve servisin kendi makinesindeki adreslere bağlanamaz. Engellenen sunucunun adı uyarı olarak loglanır, belge o kaynak olmadan dönüştürülür.
+
+Yüklenemeyen kaynak (bağlantıyı kesen, 5 saniye içinde bağlanılamayan veya 10 saniye boyunca veri göndermeyen sunucu) PDF'te yer almaz, belge onsuz dönüştürülür. Bu beklemeler `HTMLTOPDF_PAGE_TIMEOUT_MS` süresine dahildir: süre 10 saniyeden uzun olmalıdır; aynı sunucudan çok sayıda kaynak yanıtsız kalırsa yine dolabilir ve dönüşüm başarısız olur.
+
+Chromium sistemde tanımlı vekil sunucuyu kullanmaz, internete doğrudan çıkar. Dış istekler, Chromium'un User-Agent değerinde `HeadlessChrome` yerine `Chrome` yazılarak ve sonuna `MerselHtmlToPdf/1.0` eklenerek gönderilir.
 
 ## PDF Çıktı Ayarları
 

@@ -12,6 +12,9 @@ Bu proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
 ### Düzeltmeler
 
+- Belgedeki bir dış kaynağın sunucusu bağlantıyı kestiğinde dönüşüm sayfa süresi dolana kadar bekleyip başarısız oluyordu; belge artık o kaynak olmadan dönüştürülür
+- User-Agent değerinde `HeadlessChrome` geçen istekleri reddeden sunuculardaki görseller PDF'te görünmüyordu; bu değer artık `HeadlessChrome` içermez ve servisin adını (`MerselHtmlToPdf/1.0`) taşır
+- Yanıt vermeyen dış sunucu, sayfa süresi dolana kadar beklenip dönüşümü başarısız kılıyordu; 5 saniyede bağlanılamayan veya 10 saniye veri akmayan bağlantı kapatılır, belge o kaynak olmadan dönüştürülür
 - Playwright sürücü süreci kapandığında tarayıcı bağlı görünmeye devam ettiği için servis yeniden başlatılana kadar tüm dönüşümlerin başarısız olması giderildi; tarayıcı bir sonraki istekte yeniden başlatılır
 - Çöken tarayıcı yeniden başlatılırken önceki Playwright sürücüsü kapatılmıyordu
 - İstek iptal edildiğinde (istemci bağlantıyı kapattığında) dönüşüm durdurulur ve tarayıcı belleği serbest bırakılır
@@ -20,6 +23,8 @@ Bu proje [Semantic Versioning](https://semver.org/lang/tr/) kullanır.
 
 ### Davranış Değişiklikleri
 
+- Dış kaynak isteklerinin User-Agent değeri `HeadlessChrome/<sürüm>` yerine `Chrome/<sürüm> ... MerselHtmlToPdf/1.0` oldu
+- İlk yanıtı 10 saniyeden uzun süren dış kaynaklar artık PDF'e girmez (önceden sayfa süresi dolana kadar beklenirdi)
 - Eşzamanlı dönüşüm sayısı varsayılan olarak işlemci sayısıyla sınırlıdır (önceden sınırsızdı); yoğun anlarda istekler sırada bekleyebilir
 - Önceden iptal edilmiş `CancellationToken` ile çağrılan `ConvertAsync` artık dönüşüme başlamadan `OperationCanceledException` fırlatır
 - Sağlık kontrolü tarayıcıyı boş bir bağlam açıp kapatarak yoklar; tarayıcı sorunlarında `Degraded` döner

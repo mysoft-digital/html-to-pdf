@@ -29,6 +29,7 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     private IPlaywright? _playwright;
     private InternetGateway? _internetGateway;
     private IBrowser? _browser;
+    private string? _userAgent;
     private bool _disposed;
     private static bool _browserInstalled;
 
@@ -37,6 +38,11 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     /// Yanıt vermeyen bir tarayıcı veya sürücü yüzünden kilidin süresiz tutulmasını önler.
     /// </summary>
     private static readonly TimeSpan BrowserOperationTimeout = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// Dış kaynak isteklerinin User-Agent değerine eklenen, servisi tanıtan ad.
+    /// </summary>
+    private const string UserAgentProduct = "MerselHtmlToPdf/1.0";
 
     /// <summary>
     /// Dönüştürücüyü oluşturur. Tarayıcı ilk dönüşüm isteğinde başlatılır.
@@ -551,19 +557,40 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
 
             _internetGateway ??= InternetGateway.Start(_logger, IsBlockedAddress);
             _playwright = await Playwright.CreateAsync();
-            _browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+            var browser = await _playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
             {
                 Headless = true,
                 Args = ["--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", .. _internetGateway.BrowserArgs]
             });
 
+            // Tarayıcı alanı kilitsiz okunur; kimlik ondan önce hazır olmalı
+            _userAgent = await ResolveUserAgentAsync(browser).WaitAsync(BrowserOperationTimeout);
+            _browser = browser;
+
             _logger.LogInformation("Playwright Chromium tarayıcısı başarıyla başlatıldı");
-            return _browser;
+            return browser;
         }
         finally
         {
             _initLock.Release();
         }
+    }
+
+    /// <summary>
+    /// Dış kaynak isteklerinde kullanılacak User-Agent değerini oluşturur.
+    /// <para>
+    /// Bazı sunucular <c>HeadlessChrome</c> içeren istekleri reddeder ve belgedeki görseller yüklenmez; bu yüzden
+    /// <c>Chrome</c> yazılır ve servisin adı eklenir. Sürüm ve işletim sistemi çalışan tarayıcıdan alınır.
+    /// </para>
+    /// </summary>
+    private static async Task<string> ResolveUserAgentAsync(IBrowser browser)
+    {
+        var session = await browser.NewBrowserCDPSessionAsync();
+        var version = await session.SendAsync("Browser.getVersion");
+        await session.DetachAsync();
+
+        var userAgent = version!.Value.GetProperty("userAgent").GetString()!;
+        return $"{userAgent.Replace("HeadlessChrome/", "Chrome/")} {UserAgentProduct}";
     }
 
     /// <summary>
@@ -643,7 +670,7 @@ public sealed class PlaywrightPdfConverter : IHtmlToPdfConverter, IAsyncDisposab
     /// </summary>
     private async Task<IBrowserContext> NewContextWithTimeoutAsync(IBrowser browser, CancellationToken ct)
     {
-        var contextTask = browser.NewContextAsync();
+        var contextTask = browser.NewContextAsync(new BrowserNewContextOptions { UserAgent = _userAgent });
 
         try
         {

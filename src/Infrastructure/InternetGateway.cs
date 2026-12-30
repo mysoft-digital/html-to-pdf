@@ -15,6 +15,11 @@ namespace MERSEL.Services.HtmlToPdf.Infrastructure;
 /// yazılmış adresleri, iç ağa çözülen alan adlarını ve iç ağa yönlendirmeleri de kapsar. İstek yakalama
 /// (<c>RouteAsync</c>) yönlendirmeleri ve <c>navigator.sendBeacon</c> isteklerini görmediği için kullanılmaz.
 /// </para>
+/// <para>
+/// Bağlantıyı kesen veya yanıt vermeyen sunucunun bağlantısı kapatılır (<see cref="ConnectTimeout"/>,
+/// <see cref="IdleTimeout"/>); Chromium kaynağı yüklenemedi sayar ve belge o kaynak olmadan dönüştürülür.
+/// Beklemeler sayfa süresine dahildir.
+/// </para>
 /// </summary>
 internal sealed class InternetGateway : IAsyncDisposable
 {
@@ -27,6 +32,15 @@ internal sealed class InternetGateway : IAsyncDisposable
 
     /// <summary>Adı loglanan en fazla engellenmiş sunucu sayısı; her sunucu bir kez loglanır.</summary>
     private const int MaxLoggedHosts = 200;
+
+    /// <summary>Adı çözme ve bağlanmanın toplam süresi; yanıt vermeyen sunucu sayfa yükleme süresini tüketmesin.</summary>
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// İki yönde de veri akmayan bağlantının açık kalabileceği süre. Yanıt vermeyen sunucu sayfa yükleme süresini
+    /// tüketmesin, sessiz bağlantılar birikmesin.
+    /// </summary>
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>İnternette olmayan ağlar: iç ağ, aynı makine, bağlantı yerel (bulut metadata dahil) ve belirsiz adresler.</summary>
     private static readonly IPNetwork[] InternalNetworks =
@@ -117,14 +131,17 @@ internal sealed class InternetGateway : IAsyncDisposable
 
             await using var serverStream = new NetworkStream(server, ownsSocket: false);
 
-            // Bir yön bitince karşı tarafa bildirilir; kalan veri öbür yönde akmaya devam eder
+            // Bir yön bitince karşı tarafa bildirilir; kalan veri öbür yönde akmaya devam eder.
+            // Bir yön hata alırsa öbürü de durdurulur; yoksa Chromium kopan bağlantıyı öğrenemez ve yanıt bekler.
+            using var connection = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+            connection.CancelAfter(IdleTimeout);
             await Task.WhenAll(
-                PumpAsync(browserStream, serverStream, server),
-                PumpAsync(serverStream, browserStream, browser));
+                PumpAsync(browserStream, serverStream, server, IdleTimeout, connection),
+                PumpAsync(serverStream, browserStream, browser, Timeout.InfiniteTimeSpan, connection));
         }
         catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
         {
-            // Bağlantı taraflardan birinde kapandı veya servis duruyor
+            // Bağlantı taraflardan birinde kapandı, boşta kalma süresi doldu veya servis duruyor
         }
         catch (Exception ex)
         {
@@ -178,13 +195,19 @@ internal sealed class InternetGateway : IAsyncDisposable
         return (host, BinaryPrimitives.ReadUInt16BigEndian(buffer));
     }
 
-    /// <summary>Adı çözer, IP'yi denetler ve bağlanır. Bağlanamazsa sonucu Chromium'a bildirir ve <c>null</c> döner.</summary>
+    /// <summary>
+    /// Adı çözer, IP'yi denetler ve bağlanır. <see cref="ConnectTimeout"/> içinde bağlanamazsa sonucu Chromium'a
+    /// bildirir ve <c>null</c> döner.
+    /// </summary>
     private async Task<Socket?> ConnectAsync(NetworkStream browser, string host, int port)
     {
         var server = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
+        timeout.CancelAfter(ConnectTimeout);
         try
         {
-            var addresses = await Dns.GetHostAddressesAsync(host, _stopping.Token);
+            // Başlamış DNS sorgusu her platformda iptal edilemez; süre dolunca sonucu beklenmez
+            var addresses = await Dns.GetHostAddressesAsync(host, timeout.Token).WaitAsync(timeout.Token);
 
             if (addresses.Any(_isBlocked))
             {
@@ -195,11 +218,12 @@ internal sealed class InternetGateway : IAsyncDisposable
             }
 
             // Ad yeniden çözülmez; denetlenen adreslere bağlanılır
-            await server.ConnectAsync(addresses, port, _stopping.Token);
+            await server.ConnectAsync(addresses, port, timeout.Token);
             await ReplyAsync(browser, Succeeded);
             return server;
         }
-        catch (Exception ex) when (ex is SocketException or ArgumentException)
+        catch (Exception ex) when (ex is SocketException or ArgumentException
+            || (ex is OperationCanceledException && !_stopping.IsCancellationRequested))
         {
             server.Dispose();
             await ReplyAsync(browser, HostUnreachable);
@@ -219,10 +243,39 @@ internal sealed class InternetGateway : IAsyncDisposable
             _logger.LogWarning("Belge iç ağdaki bir adrese ulaşmak istedi, engellendi: {Sunucu}", host);
     }
 
-    private async Task PumpAsync(NetworkStream from, NetworkStream to, Socket toSocket)
+    /// <summary>
+    /// Bir yöndeki veriyi karşı tarafa aktarır; kaynak kapanınca bunu karşı tarafa bildirir.
+    /// Her veri <see cref="IdleTimeout"/> süresini yeniden başlatır, hata iki yönü de durdurur.
+    /// </summary>
+    /// <param name="from">Verinin okunduğu taraf.</param>
+    /// <param name="to">Verinin yazıldığı taraf.</param>
+    /// <param name="toSocket">Yazılan tarafın soketi; kaynak kapanınca gönderme yönü kapatılır.</param>
+    /// <param name="writeTimeout">
+    /// Yazılan tarafın veriyi alması için beklenecek süre. Chromium için sınırsızdır: uzun süren sayfa betiği okumayı
+    /// geciktirebilir, sağlam indirme kesilmemelidir.
+    /// </param>
+    /// <param name="connection">İki yönün paylaştığı iptal kaynağı.</param>
+    private static async Task PumpAsync(
+        NetworkStream from, NetworkStream to, Socket toSocket, TimeSpan writeTimeout, CancellationTokenSource connection)
     {
-        await from.CopyToAsync(to, _stopping.Token);
-        toSocket.Shutdown(SocketShutdown.Send);
+        try
+        {
+            var buffer = new byte[32 * 1024];
+            int count;
+            while ((count = await from.ReadAsync(buffer, connection.Token)) > 0)
+            {
+                connection.CancelAfter(writeTimeout);
+                await to.WriteAsync(buffer.AsMemory(0, count), connection.Token);
+                connection.CancelAfter(IdleTimeout);
+            }
+
+            toSocket.Shutdown(SocketShutdown.Send);
+        }
+        catch
+        {
+            await connection.CancelAsync();
+            throw;
+        }
     }
 
     private ValueTask ReadAsync(NetworkStream stream, byte[] buffer, int count)
