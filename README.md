@@ -305,7 +305,7 @@ Proje GitHub Actions ile otomatik CI/CD süreçlerine sahiptir:
 
 | Workflow | Tetikleyici | Açıklama |
 |----------|-------------|----------|
-| **CI** | `push` / `PR` → `main` | Build, test, NuGet paket doğrulama |
+| **CI** | `push` / `PR` → `main`, `develop` | Build, test, NuGet paket doğrulama |
 | **Release** | `v*` tag push | NuGet yayınlama + Docker image push + GitHub Release |
 
 ### Yeni Versiyon Yayınlama
